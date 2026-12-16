@@ -1,0 +1,17 @@
+
+timestamp,source_ip,username,event_type,asset
+2026-12-16 09:00:00,192.168.1.10,arun,successful_login,workstation-01
+2026-12-16 09:04:00,192.168.1.11,meena,successful_login,workstation-02
+2026-12-16 09:08:00,192.168.1.12,kavin,failed_login,workstation-03
+2026-12-16 09:10:00,192.168.1.12,kavin,failed_login,workstation-03
+2026-12-16 09:12:00,192.168.1.12,kavin,successful_login,workstation-03
+2026-12-16 09:18:00,192.168.1.13,priya,successful_login,finance-server
+2026-12-16 09:21:00,192.168.1.13,priya,privilege_change,finance-server
+2026-12-16 09:25:00,192.168.1.14,rahul,successful_login,workstation-04
+2026-12-16 09:29:00,192.168.1.14,rahul,mfa_disabled,workstation-04
+2026-12-16 09:33:00,192.168.1.14,rahul,data_export,finance-server
+2026-12-16 09:37:00,192.168.1.15,admin,failed_login,admin-console
+2026-12-16 09:39:00,192.168.1.15,admin,failed_login,admin-console
+2026-12-16 09:42:00,192.168.1.15,admin,successful_login,admin-console
+2026-12-16 09:45:00,192.168.1.15,admin,malware_detected,admin-console
+2026-12-16 09:50:00,192.168.1.16,divya,successful_login,workstation-05
