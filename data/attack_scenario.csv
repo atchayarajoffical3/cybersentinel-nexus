@@ -1,0 +1,17 @@
+
+timestamp,source_ip,username,event_type,asset
+2026-12-16 10:00:00,172.16.5.20,unknown_user,failed_login,public-portal
+2026-12-16 10:01:00,172.16.5.20,unknown_user,failed_login,public-portal
+2026-12-16 10:02:00,172.16.5.20,unknown_user,failed_login,public-portal
+2026-12-16 10:04:00,172.16.5.20,admin,successful_login,public-portal
+2026-12-16 10:06:00,172.16.5.20,admin,privilege_change,identity-server
+2026-12-16 10:08:00,172.16.5.20,admin,mfa_disabled,identity-server
+2026-12-16 10:10:00,172.16.5.20,admin,successful_login,finance-server
+2026-12-16 10:12:00,172.16.5.20,admin,data_export,finance-server
+2026-12-16 10:14:00,172.16.5.21,service_account,successful_login,application-server
+2026-12-16 10:16:00,172.16.5.21,service_account,privilege_change,application-server
+2026-12-16 10:18:00,172.16.5.21,service_account,data_export,application-server
+2026-12-16 10:20:00,172.16.5.22,unknown_user,failed_login,backup-server
+2026-12-16 10:22:00,172.16.5.22,unknown_user,malware_detected,backup-server
+2026-12-16 10:24:00,172.16.5.23,admin,successful_login,admin-console
+2026-12-16 10:26:00,172.16.5.23,admin,data_export,admin-console
