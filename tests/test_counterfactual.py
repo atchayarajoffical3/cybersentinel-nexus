@@ -36,8 +36,13 @@ def test_counterfactual_returns_result():
     result = analyze_counterfactuals(data)
 
     assert isinstance(result, dict)
-    assert "original_risk" in result
+    assert "original" in result
     assert "comparisons" in result
+
+    assert isinstance(result["original"], dict)
+    assert "score" in result["original"]
+    assert "severity" in result["original"]
+    assert "reasons" in result["original"]
 
 
 def test_counterfactual_comparisons_are_dataframe():
