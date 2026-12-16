@@ -1,0 +1,14 @@
+
+timestamp,source_ip,username,event_type,asset
+2026-12-16 08:00:00,10.0.0.11,arun,successful_login,workstation-01
+2026-12-16 08:05:00,10.0.0.12,meena,successful_login,workstation-02
+2026-12-16 08:10:00,10.0.0.13,kavin,successful_login,workstation-03
+2026-12-16 08:15:00,10.0.0.14,priya,successful_login,workstation-04
+2026-12-16 08:20:00,10.0.0.15,rahul,successful_login,workstation-05
+2026-12-16 08:25:00,10.0.0.11,arun,file_access,workstation-01
+2026-12-16 08:30:00,10.0.0.12,meena,file_access,workstation-02
+2026-12-16 08:35:00,10.0.0.13,kavin,successful_login,workstation-03
+2026-12-16 08:40:00,10.0.0.14,priya,file_access,workstation-04
+2026-12-16 08:45:00,10.0.0.15,rahul,successful_login,workstation-05
+2026-12-16 08:50:00,10.0.0.16,divya,successful_login,workstation-06
+2026-12-16 08:55:00,10.0.0.16,divya,file_access,workstation-06
