@@ -1,1029 +1,597 @@
 
+from pathlib import Path
+
 import streamlit as st
 import pandas as pd
-import numpy as np
-import networkx as nx
 import plotly.graph_objects as go
 
-from sklearn.ensemble import IsolationForest
-from datetime import datetime, timedelta
-from io import StringIO
+from core.data_loader import load_csv, load_dataframe
+from core.anomaly_detector import detect_anomalies
+from core.rule_engine import detect_threats
+from core.risk_engine import calculate_risk
+from core.counterfactual_engine import analyze_counterfactuals
+from core.attack_graph import build_attack_graph, get_graph_summary
+from core.explanation_engine import explain_incident, get_recommended_actions
+from core.response_engine import create_response_plan, record_decision, execute_simulated_response
+
+from database import (
+    initialize_database,
+    save_incident,
+    save_decision,
+    get_incident_history,
+    get_decision_history,
+)
+
+from utils.charts import (
+    create_event_type_chart,
+    create_severity_chart,
+    create_risk_gauge,
+    create_event_timeline,
+)
+from utils.export_reports import (
+    export_events_csv,
+    export_incident_json,
+    export_alerts_csv,
+)
 
 
-# ============================================================
-# CYBERSENTINEL NEXUS
-# Explainable AI Cybersecurity Investigation Platform
-# ============================================================
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
+
+BASE_DIR = Path(__file__).resolve().parent
 
 st.set_page_config(
     page_title="CyberSentinel Nexus",
     page_icon="🛡️",
     layout="wide",
-    initial_sidebar_state="expanded"
+    initial_sidebar_state="expanded",
 )
-
-
-# ============================================================
-# APPLICATION CONFIGURATION
-# ============================================================
-
-REQUIRED_COLUMNS = [
-    "timestamp",
-    "source_ip",
-    "username",
-    "event_type",
-    "asset"
-]
-
-SUSPICIOUS_EVENTS = [
-    "failed_login",
-    "successful_login",
-    "privilege_change",
-    "mfa_disabled",
-    "data_export",
-    "malware_detected",
-    "resource_access"
-]
-
-
-# ============================================================
-# CUSTOM STYLING
-# ============================================================
 
 st.markdown("""
 <style>
-.main {
+.stApp {
     background-color: #0b1120;
 }
-
 [data-testid="stMetric"] {
     background-color: #151f32;
     border: 1px solid #26354d;
-    padding: 16px;
-    border-radius: 12px;
-}
-
-div.stButton > button {
-    border-radius: 8px;
-    font-weight: bold;
-}
-
-h1, h2, h3 {
-    color: #e5edff;
-}
-
-.small-note {
-    color: #9caec7;
-    font-size: 13px;
+    padding: 14px;
+    border-radius: 10px;
 }
 </style>
 """, unsafe_allow_html=True)
 
 
-# ============================================================
-# SAMPLE DATA GENERATOR
-# ============================================================
-
-def generate_sample_data():
-
-    base = datetime.now() - timedelta(hours=4)
-
-    rows = [
-        ["192.168.1.10", "alice", "failed_login", "Employee Portal", 8],
-        ["192.168.1.10", "alice", "failed_login", "Employee Portal", 7],
-        ["192.168.1.10", "alice", "failed_login", "Employee Portal", 6],
-        ["192.168.1.10", "alice", "successful_login", "Employee Portal", 5],
-        ["192.168.1.10", "alice", "resource_access", "Finance Server", 4],
-        ["192.168.1.10", "alice", "privilege_change", "Finance Server", 3],
-        ["192.168.1.10", "alice", "mfa_disabled", "Finance Server", 2],
-        ["192.168.1.10", "alice", "data_export", "Finance Server", 1],
-        ["10.0.0.25", "bob", "successful_login", "HR Portal", 50],
-        ["10.0.0.25", "bob", "resource_access", "HR Portal", 45],
-        ["10.0.0.30", "charlie", "successful_login", "Public Portal", 35],
-        ["10.0.0.30", "charlie", "resource_access", "Public Portal", 30],
-        ["10.0.0.40", "david", "malware_detected", "Workstation-04", 10],
-    ]
-
-    records = []
-
-    for ip, user, event, asset, minutes_ago in rows:
-
-        records.append({
-            "timestamp": (
-                base + timedelta(minutes=minutes_ago)
-            ).isoformat(),
-            "source_ip": ip,
-            "username": user,
-            "event_type": event,
-            "asset": asset
-        })
-
-    return pd.DataFrame(records)
-
-
-# ============================================================
-# DATA VALIDATION
-# ============================================================
-
-def validate_data(df):
-
-    missing = [
-        col for col in REQUIRED_COLUMNS
-        if col not in df.columns
-    ]
-
-    if missing:
-        raise ValueError(
-            "Missing required columns: " + ", ".join(missing)
-        )
-
-    if len(df) == 0:
-        raise ValueError("The uploaded dataset is empty.")
-
-    if len(df) > 10000:
-        raise ValueError("Maximum supported upload is 10,000 rows.")
-
-    df = df[REQUIRED_COLUMNS].copy()
-
-    for col in ["source_ip", "username", "event_type", "asset"]:
-        df[col] = df[col].fillna("unknown").astype(str).str.strip()
-
-    df["event_type"] = df["event_type"].str.lower()
-
-    df["timestamp"] = pd.to_datetime(
-        df["timestamp"],
-        errors="coerce",
-        utc=True
-    )
-
-    if df["timestamp"].isna().any():
-        raise ValueError("Invalid or missing timestamps detected.")
-
-    return df.sort_values("timestamp").reset_index(drop=True)
-
-
-# ============================================================
-# FEATURE ENGINEERING
-# ============================================================
-
-def create_features(df):
-
-    features = df.groupby("source_ip").agg(
-        total_events=("event_type", "count"),
-        failed_logins=(
-            "event_type",
-            lambda x: (x == "failed_login").sum()
-        ),
-        privilege_changes=(
-            "event_type",
-            lambda x: (x == "privilege_change").sum()
-        ),
-        data_exports=(
-            "event_type",
-            lambda x: (x == "data_export").sum()
-        ),
-        unique_users=("username", "nunique"),
-        unique_assets=("asset", "nunique")
-    )
-
-    return features.fillna(0)
-
-
-# ============================================================
-# AI ANOMALY DETECTION
-# ============================================================
-
-def detect_anomalies(df):
-
-    features = create_features(df)
-
-    result = df.copy()
-    result["anomaly"] = 0
-
-    if len(features) < 5:
-        return result, features, False
-
-    model = IsolationForest(
-        n_estimators=100,
-        contamination="auto",
-        random_state=42
-    )
-
-    predictions = model.fit_predict(features)
-
-    features["anomaly"] = (
-        predictions == -1
-    ).astype(int)
-
-    anomaly_ips = features[
-        features["anomaly"] == 1
-    ].index
-
-    result.loc[
-        result["source_ip"].isin(anomaly_ips),
-        "anomaly"
-    ] = 1
-
-    return result, features, True
-
-
-# ============================================================
-# RULE-BASED THREAT DETECTION
-# ============================================================
-
-def detect_rules(df):
-
-    alerts = []
-
-    for ip, group in df.groupby("source_ip"):
-
-        failed = (
-            group["event_type"] == "failed_login"
-        ).sum()
-
-        if failed >= 3:
-            alerts.append({
-                "source_ip": ip,
-                "rule": "Repeated Failed Login",
-                "severity": "HIGH",
-                "reason": f"{failed} failed login events"
-            })
-
-        if (
-            "successful_login" in group["event_type"].values
-            and failed >= 3
-        ):
-            alerts.append({
-                "source_ip": ip,
-                "rule": "Possible Account Compromise",
-                "severity": "CRITICAL",
-                "reason": "Successful login observed after repeated failures"
-            })
-
-        if "privilege_change" in group["event_type"].values:
-            alerts.append({
-                "source_ip": ip,
-                "rule": "Privilege Escalation Indicator",
-                "severity": "HIGH",
-                "reason": "Privilege change event observed"
-            })
-
-        if "mfa_disabled" in group["event_type"].values:
-            alerts.append({
-                "source_ip": ip,
-                "rule": "MFA Disabled",
-                "severity": "HIGH",
-                "reason": "Multi-factor authentication disabled"
-            })
-
-        if "data_export" in group["event_type"].values:
-            alerts.append({
-                "source_ip": ip,
-                "rule": "Data Export Activity",
-                "severity": "HIGH",
-                "reason": "Data export event observed"
-            })
-
-        if "malware_detected" in group["event_type"].values:
-            alerts.append({
-                "source_ip": ip,
-                "rule": "Malware Indicator",
-                "severity": "CRITICAL",
-                "reason": "Malware detection event observed"
-            })
-
-    return pd.DataFrame(
-        alerts,
-        columns=["source_ip", "rule", "severity", "reason"]
-    )
-
-
-# ============================================================
-# RISK SCORING ENGINE
-# ============================================================
-
-def calculate_risk(df):
-
-    score = 0
-    reasons = []
-
-    event_counts = df["event_type"].value_counts()
-
-    failed = event_counts.get("failed_login", 0)
-
-    if failed >= 3:
-        score += 20
-        reasons.append("Repeated failed login attempts (+20)")
-
-    if (
-        failed >= 3
-        and event_counts.get("successful_login", 0) > 0
-    ):
-        score += 20
-        reasons.append("Successful login after failures (+20)")
-
-    if event_counts.get("privilege_change", 0) > 0:
-        score += 15
-        reasons.append("Privilege change detected (+15)")
-
-    if event_counts.get("mfa_disabled", 0) > 0:
-        score += 15
-        reasons.append("MFA disabled (+15)")
-
-    if event_counts.get("data_export", 0) > 0:
-        score += 15
-        reasons.append("Data export detected (+15)")
-
-    if event_counts.get("malware_detected", 0) > 0:
-        score += 25
-        reasons.append("Malware indicator detected (+25)")
-
-    if "anomaly" in df.columns and df["anomaly"].sum() > 0:
-        score += 10
-        reasons.append("AI anomaly indicator (+10)")
-
-    score = min(score, 100)
-
-    if score >= 70:
-        severity = "CRITICAL"
-    elif score >= 40:
-        severity = "HIGH"
-    elif score >= 20:
-        severity = "MEDIUM"
-    else:
-        severity = "LOW"
-
-    return score, severity, reasons
-
-
-# ============================================================
-# ATTACK RELATIONSHIP GRAPH
-# ============================================================
-
-def create_attack_graph(df):
-
-    graph = nx.Graph()
-
-    for index, row in df.iterrows():
-
-        event_id = f"Event {index + 1}"
-
-        graph.add_node(
-            event_id,
-            event=row["event_type"],
-            user=row["username"],
-            ip=row["source_ip"],
-            asset=row["asset"]
-        )
-
-    for i in range(len(df)):
-
-        for j in range(i + 1, len(df)):
-
-            first = df.iloc[i]
-            second = df.iloc[j]
-
-            same_user = first["username"] == second["username"]
-            same_ip = first["source_ip"] == second["source_ip"]
-
-            time_difference = abs(
-                (second["timestamp"] - first["timestamp"])
-                .total_seconds()
-            )
-
-            if (
-                (same_user or same_ip)
-                and time_difference <= 3600
-            ):
-
-                graph.add_edge(
-                    f"Event {i + 1}",
-                    f"Event {j + 1}"
-                )
-
-    return graph
-
-
-def draw_attack_graph(graph):
-
-    if graph.number_of_nodes() == 0:
-        st.info("No graph data available.")
-        return
-
-    positions = nx.spring_layout(
-        graph,
-        seed=42
-    )
-
-    edge_x = []
-    edge_y = []
-
-    for source, target in graph.edges():
-
-        x0, y0 = positions[source]
-        x1, y1 = positions[target]
-
-        edge_x.extend([x0, x1, None])
-        edge_y.extend([y0, y1, None])
-
-    edge_trace = go.Scatter(
-        x=edge_x,
-        y=edge_y,
-        mode="lines",
-        line=dict(width=1, color="#607d9b"),
-        hoverinfo="none"
-    )
-
-    node_x = []
-    node_y = []
-    node_text = []
-
-    for node in graph.nodes():
-
-        x, y = positions[node]
-
-        node_x.append(x)
-        node_y.append(y)
-
-        details = graph.nodes[node]
-
-        node_text.append(
-            f"{node}<br>"
-            f"Event: {details['event']}<br>"
-            f"User: {details['user']}<br>"
-            f"IP: {details['ip']}<br>"
-            f"Asset: {details['asset']}"
-        )
-
-    node_trace = go.Scatter(
-        x=node_x,
-        y=node_y,
-        mode="markers+text",
-        text=list(graph.nodes()),
-        textposition="top center",
-        hovertext=node_text,
-        hoverinfo="text",
-        marker=dict(
-            size=18,
-            color="#38bdf8",
-            line=dict(width=2, color="#ffffff")
-        )
-    )
-
-    fig = go.Figure(
-        data=[edge_trace, node_trace]
-    )
-
-    fig.update_layout(
-        title="Security Event Relationship Graph",
-        showlegend=False,
-        height=550,
-        template="plotly_dark",
-        xaxis=dict(visible=False),
-        yaxis=dict(visible=False)
-    )
-
-    st.plotly_chart(
-        fig,
-        use_container_width=True
-    )
-
-
-# ============================================================
-# COUNTERFACTUAL ANALYSIS
-# ============================================================
-
-def perform_counterfactual(df):
-
-    original_score, _, _ = calculate_risk(df)
-
-    results = []
-
-    for index in df.index:
-
-        modified = df.drop(index).copy()
-
-        modified_score, _, _ = calculate_risk(modified)
-
-        results.append({
-            "event_removed": index + 1,
-            "original_score": original_score,
-            "new_score": modified_score,
-            "score_difference": original_score - modified_score
-        })
-
-    return pd.DataFrame(results)
-
-
-# ============================================================
-# REPORT EXPORT
-# ============================================================
-
-def export_report(df, alerts):
-
-    output = StringIO()
-
-    df.to_csv(output, index=False)
-
-    return output.getvalue()
-
-
-# ============================================================
-# SESSION STATE
-# ============================================================
-
-if "events" not in st.session_state:
-    st.session_state.events = generate_sample_data()
-
-if "decisions" not in st.session_state:
-    st.session_state.decisions = []
-
-
-# ============================================================
-# SIDEBAR NAVIGATION
-# ============================================================
+# --------------------------------------------------
+# DATABASE INITIALIZATION
+# --------------------------------------------------
+
+try:
+    initialize_database()
+    database_ready = True
+except Exception as error:
+    database_ready = False
+    st.error(f"Database initialization failed: {error}")
+
+
+# --------------------------------------------------
+# SIDEBAR AND DATA INPUT
+# --------------------------------------------------
 
 st.sidebar.title("🛡️ CyberSentinel Nexus")
-
-st.sidebar.caption(
-    "AI-Powered Cybersecurity Investigation Platform"
-)
+st.sidebar.caption("Explainable AI Cybersecurity Investigation")
 
 page = st.sidebar.radio(
     "Navigation",
     [
-        "Overview",
-        "Event Ingestion",
-        "Threat Detection",
-        "Attack Chain",
+        "Security Dashboard",
         "Incident Investigation",
+        "Attack Relationship Graph",
         "Counterfactual Analysis",
-        "Response Center",
-        "System Health"
-    ]
+        "Incident History",
+    ],
 )
 
 st.sidebar.divider()
+st.sidebar.subheader("Event Data")
 
-st.sidebar.caption(
-    "Prototype mode | Synthetic demo data"
+data_source = st.sidebar.radio(
+    "Choose data source",
+    ["Sample Events", "Benign Events", "Attack Scenario", "Upload CSV"],
 )
 
+uploaded_file = None
 
-# ============================================================
-# LOAD CURRENT DATA
-# ============================================================
+if data_source == "Upload CSV":
+    uploaded_file = st.sidebar.file_uploader(
+        "Upload security event CSV",
+        type=["csv"],
+    )
 
-events = st.session_state.events.copy()
+
+# --------------------------------------------------
+# LOAD DATA
+# --------------------------------------------------
+
+data = None
 
 try:
-    events = validate_data(events)
-    analyzed_events, features, model_trained = detect_anomalies(events)
-    alerts = detect_rules(analyzed_events)
-    risk_score, severity, reasons = calculate_risk(analyzed_events)
-    graph = create_attack_graph(analyzed_events)
+    if data_source == "Upload CSV":
+        if uploaded_file is not None:
+            data = load_csv(uploaded_file)
+
+    else:
+        filenames = {
+            "Sample Events": "sample_events.csv",
+            "Benign Events": "benign_events.csv",
+            "Attack Scenario": "attack_scenario.csv",
+        }
+
+        csv_path = BASE_DIR / "data" / filenames[data_source]
+
+        if not csv_path.exists():
+            st.error(f"Dataset not found: {csv_path}")
+        else:
+            data = load_csv(csv_path)
 
 except Exception as error:
-
-    st.error(f"Data processing error: {error}")
-    st.stop()
+    st.error(f"Unable to load event data: {error}")
 
 
-# ============================================================
-# PAGE 1: OVERVIEW
-# ============================================================
+# --------------------------------------------------
+# RUN ANALYSIS
+# --------------------------------------------------
 
-if page == "Overview":
+if data is not None:
+
+    anomaly_result = detect_anomalies(data)
+
+    analyzed_data = data.copy()
+
+    anomalous_ips = anomaly_result.get("anomalous_ips", [])
+
+    analyzed_data["anomaly"] = (
+        analyzed_data["source_ip"].isin(anomalous_ips).astype(int)
+    )
+
+    alerts = detect_threats(analyzed_data)
+    risk = calculate_risk(analyzed_data)
+    explanation = explain_incident(analyzed_data)
+    recommended_actions = get_recommended_actions(explanation)
+    response_plan = create_response_plan(risk["severity"])
+
+    graph = build_attack_graph(analyzed_data)
+    graph_summary = get_graph_summary(graph)
+
+    counterfactual = analyze_counterfactuals(analyzed_data)
 
     st.title("🛡️ CyberSentinel Nexus")
-
-    st.subheader(
-        "Intelligent Threat Detection and Investigation"
-    )
-
-    st.caption(
-        "Explainable AI-assisted security event analysis."
-    )
-
-    c1, c2, c3, c4 = st.columns(4)
-
-    c1.metric("Total Events", len(events))
-    c2.metric("Threat Alerts", len(alerts))
-    c3.metric("Risk Score", f"{risk_score}/100")
-    c4.metric("Severity", severity)
-
-    st.divider()
-
-    left, right = st.columns(2)
-
-    with left:
-
-        st.subheader("Event Distribution")
-
-        distribution = events["event_type"].value_counts()
-
-        st.bar_chart(distribution)
-
-    with right:
-
-        st.subheader("Threat Severity")
-
-        if not alerts.empty:
-            st.bar_chart(alerts["severity"].value_counts())
-        else:
-            st.success("No rule-based alerts detected.")
-
-    st.subheader("Recent Security Events")
-
-    st.dataframe(
-        analyzed_events.sort_values(
-            "timestamp",
-            ascending=False
-        ),
-        use_container_width=True,
-        hide_index=True
-    )
+    st.caption("AI-Assisted Security Event Analysis and Investigation")
 
     st.info(
-        "Risk scores are heuristic indicators, not proof of an attack."
+        f"Loaded {len(analyzed_data)} events from: {data_source}"
     )
 
+    # --------------------------------------------------
+    # SECURITY DASHBOARD
+    # --------------------------------------------------
 
-# ============================================================
-# PAGE 2: EVENT INGESTION
-# ============================================================
+    if page == "Security Dashboard":
 
-elif page == "Event Ingestion":
+        st.header("Security Overview")
 
-    st.title("📥 Security Event Ingestion")
+        col1, col2, col3, col4 = st.columns(4)
 
-    st.write(
-        "Upload security logs in CSV format."
-    )
+        col1.metric("Total Events", len(analyzed_data))
+        col2.metric("Threat Alerts", len(alerts))
+        col3.metric("Risk Score", f'{risk["score"]}/100')
+        col4.metric("Anomalous IPs", len(anomalous_ips))
 
-    uploaded_file = st.file_uploader(
-        "Upload CSV",
-        type=["csv"]
-    )
+        left, right = st.columns(2)
 
-    if uploaded_file:
-
-        try:
-
-            uploaded = pd.read_csv(uploaded_file)
-
-            validated = validate_data(uploaded)
-
-            st.success(
-                f"Successfully validated {len(validated)} events."
+        with left:
+            st.plotly_chart(
+                create_risk_gauge(risk["score"]),
+                use_container_width=True,
             )
 
-            st.dataframe(
-                validated,
-                use_container_width=True
+        with right:
+            st.plotly_chart(
+                create_event_type_chart(analyzed_data),
+                use_container_width=True,
             )
 
-            if st.button("Use Uploaded Dataset"):
-
-                st.session_state.events = validated
-                st.success("Dataset loaded successfully.")
-                st.rerun()
-
-        except Exception as error:
-
-            st.error(str(error))
-
-    st.divider()
-
-    st.subheader("Required CSV Columns")
-
-    st.code(
-        "timestamp,source_ip,username,event_type,asset"
-    )
-
-    if st.button("Restore Synthetic Demo Dataset"):
-
-        st.session_state.events = generate_sample_data()
-        st.success("Demo dataset restored.")
-        st.rerun()
-
-
-# ============================================================
-# PAGE 3: THREAT DETECTION
-# ============================================================
-
-elif page == "Threat Detection":
-
-    st.title("🔍 AI Threat Detection")
-
-    st.subheader("Anomaly Detection")
-
-    if model_trained:
-
-        st.success(
-            "Isolation Forest trained on the current event dataset."
+        st.plotly_chart(
+            create_severity_chart(alerts),
+            use_container_width=True,
         )
 
-        anomaly_count = int(
-            analyzed_events["anomaly"].sum()
+        st.plotly_chart(
+            create_event_timeline(analyzed_data),
+            use_container_width=True,
+        )
+
+        st.subheader("Risk Explanation")
+
+        for reason in risk["reasons"]:
+            st.write(f"• {reason}")
+
+        if not risk["reasons"]:
+            st.success("No risk indicators were identified by the current rules.")
+
+        st.subheader("Detected Threats")
+
+        if alerts:
+            st.dataframe(
+                pd.DataFrame(alerts),
+                use_container_width=True,
+            )
+        else:
+            st.success("No rule-based threat alerts detected.")
+
+        st.subheader("Anomaly Detection")
+
+        if anomaly_result["status"] == "success":
+            st.write("IsolationForest analysis completed.")
+            st.write("Anomalous IP addresses:", anomalous_ips)
+            st.dataframe(
+                anomaly_result["features"],
+                use_container_width=True,
+            )
+        else:
+            st.warning(anomaly_result["message"])
+
+        st.download_button(
+            "Download Event CSV",
+            data=export_events_csv(analyzed_data),
+            file_name="cybersentinel_events.csv",
+            mime="text/csv",
+        )
+
+        st.download_button(
+            "Download Alerts CSV",
+            data=export_alerts_csv(alerts),
+            file_name="cybersentinel_alerts.csv",
+            mime="text/csv",
+        )
+
+    # --------------------------------------------------
+    # INCIDENT INVESTIGATION
+    # --------------------------------------------------
+
+    elif page == "Incident Investigation":
+
+        st.header("Incident Investigation")
+
+        st.subheader("Evidence Summary")
+
+        st.write(f'**Risk Score:** {risk["score"]}/100')
+        st.write(f'**Severity:** {risk["severity"]}')
+        st.write(f'**Evidence Events:** {explanation["evidence_count"]}')
+
+        st.subheader("Risk Factors")
+
+        for reason in explanation["risk_reasons"]:
+            st.write(f"• {reason}")
+
+        st.subheader("Recommended Analyst Actions")
+
+        for action in recommended_actions:
+            st.write(f"• {action}")
+
+        st.subheader("Event Evidence")
+
+        evidence = pd.DataFrame(explanation["evidence"])
+        st.dataframe(evidence, use_container_width=True)
+
+        st.warning(explanation["analyst_note"])
+
+        st.divider()
+        st.subheader("Save Investigation")
+
+        if not database_ready:
+            st.error("Database is unavailable. Investigation cannot be saved.")
+        elif st.button("Save Incident to Database", type="primary"):
+            try:
+                incident_id = save_incident(
+                    risk_score=risk["score"],
+                    severity=risk["severity"],
+                    event_count=len(analyzed_data),
+                    summary={
+                        "risk_reasons": risk["reasons"],
+                        "alert_count": len(alerts),
+                        "anomalous_ips": anomalous_ips,
+                        "data_source": data_source,
+                    },
+                    events=analyzed_data.to_dict("records"),
+                )
+
+                st.session_state["current_incident_id"] = incident_id
+                st.success(f"Incident saved successfully: {incident_id}")
+
+            except Exception as error:
+                st.error(f"Unable to save incident: {error}")
+
+        if st.session_state.get("current_incident_id"):
+            st.caption(
+                "Current saved incident: "
+                + st.session_state["current_incident_id"]
+            )
+
+        st.download_button(
+            "Download Investigation JSON",
+            data=export_incident_json(
+                {
+                    "risk": risk,
+                    "explanation": explanation,
+                    "graph_summary": graph_summary,
+                },
+                events=analyzed_data.to_dict("records"),
+            ),
+            file_name="cybersentinel_investigation.json",
+            mime="application/json",
+        )
+
+    # --------------------------------------------------
+    # ATTACK RELATIONSHIP GRAPH
+    # --------------------------------------------------
+
+    elif page == "Attack Relationship Graph":
+
+        st.header("Attack Relationship Graph")
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric("Event Nodes", graph_summary["total_events"])
+        col2.metric("Relationships", graph_summary["relationships"])
+        col3.metric("Investigation Groups", graph_summary["investigation_groups"])
+
+        if graph.number_of_nodes() > 0:
+
+            positions = __import__("networkx").spring_layout(
+                graph,
+                seed=42,
+            )
+
+            edge_x = []
+            edge_y = []
+
+            for source, target in graph.edges():
+                x0, y0 = positions[source]
+                x1, y1 = positions[target]
+                edge_x.extend([x0, x1, None])
+                edge_y.extend([y0, y1, None])
+
+            edge_trace = go.Scatter(
+                x=edge_x,
+                y=edge_y,
+                mode="lines",
+                line=dict(width=1, color="#64748b"),
+                hoverinfo="none",
+            )
+
+            node_x = []
+            node_y = []
+            node_text = []
+
+            for node in graph.nodes():
+                x, y = positions[node]
+                details = graph.nodes[node]
+
+                node_x.append(x)
+                node_y.append(y)
+
+                node_text.append(
+                    f'{details["event_id"]}<br>'
+                    f'Type: {details["event_type"]}<br>'
+                    f'IP: {details["source_ip"]}<br>'
+                    f'User: {details["username"]}<br>'
+                    f'Asset: {details["asset"]}'
+                )
+
+            node_trace = go.Scatter(
+                x=node_x,
+                y=node_y,
+                mode="markers",
+                marker=dict(size=13, color="#38bdf8"),
+                text=node_text,
+                hoverinfo="text",
+            )
+
+            figure = go.Figure(
+                data=[edge_trace, node_trace],
+                layout=go.Layout(
+                    template="plotly_dark",
+                    showlegend=False,
+                    hovermode="closest",
+                    margin=dict(l=10, r=10, t=30, b=10),
+                    xaxis=dict(visible=False),
+                    yaxis=dict(visible=False),
+                ),
+            )
+
+            st.plotly_chart(figure, use_container_width=True)
+
+            st.caption(
+                "Edges represent shared IP, username, or asset within the "
+                "configured time window. They do not prove causation."
+            )
+
+        else:
+            st.info("No event relationships available.")
+
+    # --------------------------------------------------
+    # COUNTERFACTUAL ANALYSIS
+    # --------------------------------------------------
+
+    elif page == "Counterfactual Analysis":
+
+        st.header("Counterfactual Risk Sensitivity")
+
+        st.write(
+            "This analysis removes one event at a time and recalculates "
+            "the heuristic risk score."
         )
 
         st.metric(
-            "Events associated with anomalous IP groups",
-            anomaly_count
+            "Original Risk Score",
+            f'{counterfactual["original"]["score"]}/100',
         )
 
-    else:
+        comparisons = counterfactual["comparisons"]
 
-        st.warning(
-            "At least five distinct source IP groups are required "
-            "to train the anomaly detector."
+        if not comparisons.empty:
+            st.dataframe(comparisons, use_container_width=True)
+
+            st.plotly_chart(
+                go.Figure(
+                    data=[
+                        go.Bar(
+                            x=comparisons["removed_event"].astype(str),
+                            y=comparisons["score_difference"],
+                        )
+                    ],
+                    layout=go.Layout(
+                        title="Risk Score Change After Removing Each Event",
+                        template="plotly_dark",
+                        xaxis_title="Removed Event Index",
+                        yaxis_title="Score Difference",
+                    ),
+                ),
+                use_container_width=True,
+            )
+        else:
+            st.info("No counterfactual comparisons available.")
+
+        st.caption(
+            "Score sensitivity is not proof of causal impact or attacker intent."
         )
 
-    st.subheader("Rule-Based Threat Detection")
+    # --------------------------------------------------
+    # INCIDENT HISTORY
+    # --------------------------------------------------
 
-    if alerts.empty:
+    elif page == "Incident History":
 
-        st.success("No rule alerts detected.")
+        st.header("Stored Incident History")
 
-    else:
+        if database_ready:
 
-        st.dataframe(
-            alerts,
-            use_container_width=True,
-            hide_index=True
+            try:
+                history = get_incident_history(limit=100)
+
+                if history:
+                    st.dataframe(
+                        pd.DataFrame(history),
+                        use_container_width=True,
+                    )
+                else:
+                    st.info("No incidents have been saved yet.")
+
+                st.subheader("Analyst Decision History")
+
+                decisions = get_decision_history(limit=100)
+
+                if decisions:
+                    st.dataframe(
+                        pd.DataFrame(decisions),
+                        use_container_width=True,
+                    )
+                else:
+                    st.info("No analyst decisions have been recorded.")
+
+            except Exception as error:
+                st.error(f"Unable to retrieve history: {error}")
+
+        else:
+            st.error("Database is unavailable.")
+
+    # --------------------------------------------------
+    # HUMAN-APPROVED SIMULATED RESPONSE
+    # --------------------------------------------------
+
+    st.sidebar.divider()
+    st.sidebar.subheader("Analyst Response")
+
+    st.sidebar.caption(
+        "Save an incident from Incident Investigation before recording "
+        "a response decision."
+    )
+
+    current_incident_id = st.session_state.get("current_incident_id")
+
+    if current_incident_id and database_ready:
+
+        st.sidebar.write("Response plan:")
+
+        for action in response_plan["actions"]:
+            st.sidebar.write(f"• {action}")
+
+        st.sidebar.caption("Simulation only — no real system changes.")
+
+        analyst = st.sidebar.text_input(
+            "Analyst ID",
+            value="demo_analyst",
         )
 
-    st.subheader("Source IP Feature Analysis")
+        if st.sidebar.button("Approve Simulated Response"):
+            try:
+                approval = record_decision(
+                    current_incident_id,
+                    "APPROVED",
+                    analyst,
+                )
 
-    st.dataframe(
-        features,
-        use_container_width=True
-    )
+                save_decision(
+                    current_incident_id,
+                    "APPROVED",
+                    analyst,
+                )
 
+                result = execute_simulated_response(approval)
 
-# ============================================================
-# PAGE 4: ATTACK CHAIN
-# ============================================================
+                st.sidebar.success(result["message"])
 
-elif page == "Attack Chain":
+            except Exception as error:
+                st.sidebar.error(f"Approval failed: {error}")
 
-    st.title("🕸️ Attack Relationship Reconstruction")
+        if st.sidebar.button("Reject Response"):
+            try:
+                record_decision(
+                    current_incident_id,
+                    "REJECTED",
+                    analyst,
+                )
 
-    st.write(
-        "Events are connected when they share a username "
-        "or source IP and occur within a 60-minute window."
-    )
+                save_decision(
+                    current_incident_id,
+                    "REJECTED",
+                    analyst,
+                )
 
-    draw_attack_graph(graph)
+                st.sidebar.info("Rejection recorded. No response executed.")
 
-    st.metric(
-        "Relationship Connections",
-        graph.number_of_edges()
-    )
+            except Exception as error:
+                st.sidebar.error(f"Decision recording failed: {error}")
 
-    st.warning(
-        "Connections indicate shared attributes and timing. "
-        "They do not independently prove an attack chain."
-    )
-
-
-# ============================================================
-# PAGE 5: INCIDENT INVESTIGATION
-# ============================================================
-
-elif page == "Incident Investigation":
-
-    st.title("🔬 Incident Investigation")
-
-    st.metric(
-        "Current Risk Score",
-        f"{risk_score}/100"
-    )
-
-    st.metric(
-        "Severity",
-        severity
-    )
-
-    st.subheader("Evidence and Explanations")
-
-    if reasons:
-
-        for reason in reasons:
-            st.write("•", reason)
-
-    else:
-
-        st.success("No risk indicators triggered.")
-
-    st.subheader("Detected Alerts")
-
-    if not alerts.empty:
-
-        st.dataframe(
-            alerts,
-            use_container_width=True
-        )
-
-    else:
-
-        st.info("No alerts available.")
-
-    st.subheader("Event Timeline")
-
-    st.dataframe(
-        analyzed_events[
-            [
-                "timestamp",
-                "source_ip",
-                "username",
-                "event_type",
-                "asset"
-            ]
-        ],
-        use_container_width=True,
-        hide_index=True
-    )
-
-
-# ============================================================
-# PAGE 6: COUNTERFACTUAL ANALYSIS
-# ============================================================
-
-elif page == "Counterfactual Analysis":
-
-    st.title("🧪 Counterfactual Risk Analysis")
-
-    st.write(
-        "Evaluate how the heuristic risk score changes "
-        "when individual events are excluded."
-    )
-
-    counterfactual_results = perform_counterfactual(
-        analyzed_events
-    )
-
-    st.metric(
-        "Original Risk Score",
-        f"{risk_score}/100"
-    )
-
-    st.dataframe(
-        counterfactual_results,
-        use_container_width=True,
-        hide_index=True
-    )
-
-    st.bar_chart(
-        counterfactual_results.set_index(
-            "event_removed"
-        )["score_difference"]
-    )
-
-    st.caption(
-        "This is score sensitivity analysis, not causal proof "
-        "that an excluded event is false or irrelevant."
-    )
-
-
-# ============================================================
-# PAGE 7: RESPONSE CENTER
-# ============================================================
-
-elif page == "Response Center":
-
-    st.title("🚨 Security Response Center")
-
-    st.warning(
-        "All response actions are simulated. "
-        "No actual user accounts, devices, or networks are modified."
-    )
-
-    st.metric(
-        "Incident Severity",
-        severity
-    )
-
-    st.subheader("Suggested Response")
-
-    recommendations = []
-
-    if severity in ["HIGH", "CRITICAL"]:
-
-        recommendations = [
-            "Request analyst verification",
-            "Review affected account activity",
-            "Check MFA and privilege-change history",
-            "Preserve relevant security logs"
-        ]
-
-    else:
-
-        recommendations = [
-            "Continue monitoring",
-            "Review suspicious event patterns"
-        ]
-
-    for item in recommendations:
-        st.write("•", item)
+    # --------------------------------------------------
+    # LIMITATIONS
+    # --------------------------------------------------
 
     st.divider()
 
-    st.subheader("Human Approval Workflow")
-
-    if st.button("Approve Simulated Response"):
-
-        st.session_state.decisions.append({
-            "time": datetime.now().isoformat(),
-            "decision": "APPROVED",
-            "risk": risk_score
-        })
-
-        st.success(
-            "Simulated response approved by analyst."
-        )
-
-    if st.button("Reject Simulated Response"):
-
-        st.session_state.decisions.append({
-            "time": datetime.now().isoformat(),
-            "decision": "REJECTED",
-            "risk": risk_score
-        })
-
-        st.info(
-            "Simulated response rejected by analyst."
-        )
-
-    st.subheader("Decision History")
-
-    if st.session_state.decisions:
-
-        st.dataframe(
-            pd.DataFrame(st.session_state.decisions),
-            use_container_width=True
-        )
-
-    else:
-
-        st.info("No decisions recorded in this session.")
-
-
-# ============================================================
-# PAGE 8: SYSTEM HEALTH
-# ============================================================
-
-elif page == "System Health":
-
-    st.title("⚙️ System Health")
-
-    health = {
-        "Data ingestion": "Operational",
-        "Data validation": "Operational",
-        "Rule engine": "Operational",
-        "Risk scoring": "Operational",
-        "Attack relationship graph": "Operational",
-        "Counterfactual analysis": "Operational",
-        "Response simulation": "Operational"
-    }
-
-    if model_trained:
-        health["Isolation Forest"] = "Trained"
-    else:
-        health["Isolation Forest"] = "Insufficient IP groups"
-
-    for component, status in health.items():
-
-        st.write(
-            f"**{component}:** {status}"
-        )
-
-    st.subheader("Environment")
-
-    st.write("Python-based Streamlit application")
-    st.write("Dataset size:", len(events))
-    st.write("Distinct source IPs:", events["source_ip"].nunique())
-
-    st.subheader("Export Security Events")
-
-    csv_data = export_report(events, alerts)
-
-    st.download_button(
-        "Download Event Report",
-        data=csv_data,
-        file_name="cybersentinel_report.csv",
-        mime="text/csv"
+    st.caption(
+        "Prototype notice: Risk scores are heuristic, anomaly detection "
+        "is not proof of malicious activity, event relationships do not "
+        "prove causation, and response actions are simulated only. "
+        "Use synthetic or anonymized logs in this public demonstration."
     )
 
-
-# ============================================================
-# FOOTER
-# ============================================================
-
-st.divider()
-
-st.caption(
-    "CyberSentinel Nexus | AI-assisted cybersecurity prototype | "
-    "Human verification required | Simulated response only"
-)
+else:
+    st.title("🛡️ CyberSentinel Nexus")
+    st.info("Choose a sample dataset or upload a valid CSV to begin analysis.")
+    st.markdown(
+        "Required columns: `timestamp`, `source_ip`, `username`, "
+        "`event_type`, `asset`"
+    )
